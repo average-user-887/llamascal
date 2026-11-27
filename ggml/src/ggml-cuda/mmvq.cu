@@ -1173,38 +1173,43 @@ static __device__ __forceinline__ void p104_mmvq_kloop_q4_col(
     }
 }
 
-// p104 v17: per-row Q4_K/Q5_K dot product with hoisted q8_1 u[2][QI8_1] and magic-float scale decoding.
-template <ggml_type type>
+// p104 v17/v18: per-row Q4_K/Q5_K dot product with hoisted q8_1 u[2][vdr] and magic-float scale decoding.
+template <ggml_type type, int vdr = 8>
 static __device__ __forceinline__ float p104_mmvq_q45_n1_row(
-        const void * __restrict__ vx, const int row_kbx, const int j_sub,
-        const int (&u)[2][QI8_1], const float (&d8)[2], const float (&fsum_m)[2]) {
-    int v[8];
-    int vh[8];
+        const void * __restrict__ vx, const int row_kbx, const int j_sub, const int h4,
+        const int (&u)[2][vdr], const float (&d8)[2], const float (&fsum_m)[2]) {
+    static_assert(vdr == 4 || vdr == 8, "unsupported vdr");
+    int v[vdr];
+    int vh[vdr];
     const uint16_t * scales;
     float2 dmf;
     if constexpr (type == GGML_TYPE_Q4_K) {
         const block_q4_K * bq = (const block_q4_K *) vx + row_kbx;
-        const int4 * q4 = (const int4 *) (bq->qs + 32 * j_sub);
+        const int4 * q4 = (const int4 *) (bq->qs + 32 * j_sub) + h4;
         const int4 v0 = __ldg(q4 + 0);
-        const int4 v1 = __ldg(q4 + 1);
         v[0] = v0.x; v[1] = v0.y; v[2] = v0.z; v[3] = v0.w;
-        v[4] = v1.x; v[5] = v1.y; v[6] = v1.z; v[7] = v1.w;
+        if constexpr (vdr == 8) {
+            const int4 v1 = __ldg(q4 + 1);
+            v[4] = v1.x; v[5] = v1.y; v[6] = v1.z; v[7] = v1.w;
+        }
         scales = (const uint16_t *) bq->scales;
         dmf = __half22float2(__ldg(&bq->dm));
     } else {
         const block_q5_K * bq = (const block_q5_K *) vx + row_kbx;
-        const int4 * q5 = (const int4 *) (bq->qs + 32 * j_sub);
-        const int4 * qh = (const int4 *) bq->qh;
+        const int4 * q5 = (const int4 *) (bq->qs + 32 * j_sub) + h4;
+        const int4 * qh = (const int4 *) bq->qh + h4;
         const int4 v0 = __ldg(q5 + 0);
-        const int4 v1 = __ldg(q5 + 1);
         const int4 h0 = __ldg(qh + 0);
-        const int4 h1 = __ldg(qh + 1);
         v[0] = v0.x; v[1] = v0.y; v[2] = v0.z; v[3] = v0.w;
-        v[4] = v1.x; v[5] = v1.y; v[6] = v1.z; v[7] = v1.w;
         vh[0] = h0.x >> (2 * j_sub); vh[1] = h0.y >> (2 * j_sub);
         vh[2] = h0.z >> (2 * j_sub); vh[3] = h0.w >> (2 * j_sub);
-        vh[4] = h1.x >> (2 * j_sub); vh[5] = h1.y >> (2 * j_sub);
-        vh[6] = h1.z >> (2 * j_sub); vh[7] = h1.w >> (2 * j_sub);
+        if constexpr (vdr == 8) {
+            const int4 v1 = __ldg(q5 + 1);
+            const int4 h1 = __ldg(qh + 1);
+            v[4] = v1.x; v[5] = v1.y; v[6] = v1.z; v[7] = v1.w;
+            vh[4] = h1.x >> (2 * j_sub); vh[5] = h1.y >> (2 * j_sub);
+            vh[6] = h1.z >> (2 * j_sub); vh[7] = h1.w >> (2 * j_sub);
+        }
         scales = (const uint16_t *) bq->scales;
         dmf = __half22float2(__ldg(&bq->dm));
     }
@@ -1229,7 +1234,7 @@ static __device__ __forceinline__ float p104_mmvq_q45_n1_row(
     for (int i_sub = 0; i_sub < 2; ++i_sub) {
         int sumi_d = P104_MMVQ_MAGIC_I;
 #pragma unroll
-        for (int l = 0; l < QI8_1; ++l) {
+        for (int l = 0; l < vdr; ++l) {
             int vl = (v[l] >> (4 * i_sub)) & 0x0F0F0F0F;
             if constexpr (type == GGML_TYPE_Q5_K) {
                 vl |= (vh[l] << (4 - i_sub)) & 0x10101010;
@@ -1243,9 +1248,8 @@ static __device__ __forceinline__ float p104_mmvq_q45_n1_row(
     return row_sum;
 }
 
-// p104 v15/v17: single-column hoisted-y + magic-float k-loop for Q4_K/Q5_K on Pascal (ncols_dst == 1, optional gate fusion).
-// Loads q8_1 u[2][8] once via int4 __ldg, computes exact sumi_m once across rows_per_cuda_block (and gate weights), and uses magic-float.
-template <ggml_type type, int rows_per_cuda_block, bool has_fusion>
+// p104 v15/v17/v18: single-column hoisted-y + magic-float k-loop for Q4_K/Q5_K on Pascal (ncols_dst == 1, optional gate fusion).
+template <ggml_type type, int rows_per_cuda_block, bool has_fusion, int vdr = 8>
 static __device__ __forceinline__ void p104_mmvq_kloop_q45_n1(
         const void * __restrict__ vx, const void * __restrict__ vgate, const bool use_gate,
         const block_q8_1 * __restrict__ y,
@@ -1254,23 +1258,23 @@ static __device__ __forceinline__ void p104_mmvq_kloop_q45_n1(
         float (&tmp)[1][rows_per_cuda_block], float (&tmp_gate)[1][rows_per_cuda_block]) {
     constexpr int qk = ggml_cuda_type_traits<type>::qk;
     constexpr int qi = ggml_cuda_type_traits<type>::qi;
-    constexpr int vdr = 8;
     const int kqs = vdr * (tid % (qi / vdr));
     const int j_sub = kqs / 8;
+    const int h4 = (vdr == 4) ? ((kqs >> 2) & 1) : 0;
 
     for (int kbx = tid / (qi / vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
         const int kby = kbx * (qk / QK8_1);
 
-        int   u[2][QI8_1];
+        int   u[2][vdr];
         float d8[2];
         float fsum_m[2];
 #pragma unroll
         for (int i_sub = 0; i_sub < 2; ++i_sub) {
             const block_q8_1 * bq8i = &y[kby + 2 * j_sub + i_sub];
-            const int * q8 = (const int *) bq8i->qs;
+            const int * q8 = (const int *) bq8i->qs + 4 * h4;
             int sumi_m = P104_MMVQ_MAGIC_I;
 #pragma unroll
-            for (int l = 0; l < QI8_1; ++l) {
+            for (int l = 0; l < vdr; ++l) {
                 const int uv = __ldg(q8 + l);
                 u[i_sub][l] = uv;
                 sumi_m = ggml_cuda_dp4a(0x01010101, uv, sumi_m);
@@ -1283,25 +1287,64 @@ static __device__ __forceinline__ void p104_mmvq_kloop_q45_n1(
 #pragma unroll
         for (int r = 0; r < rows_per_cuda_block; ++r) {
             const int row_kbx = kbx_offset + r * stride_row_x + kbx;
-            tmp[0][r] += p104_mmvq_q45_n1_row<type>(vx, row_kbx, j_sub, u, d8, fsum_m);
+            tmp[0][r] += p104_mmvq_q45_n1_row<type, vdr>(vx, row_kbx, j_sub, h4, u, d8, fsum_m);
             if constexpr (has_fusion) {
                 if (use_gate) {
-                    tmp_gate[0][r] += p104_mmvq_q45_n1_row<type>(vgate, row_kbx, j_sub, u, d8, fsum_m);
+                    tmp_gate[0][r] += p104_mmvq_q45_n1_row<type, vdr>(vgate, row_kbx, j_sub, h4, u, d8, fsum_m);
                 }
             }
         }
     }
 }
 
-// p104 v15: hoisted-y + single -32*sum(u) k-loop for Q6_K on Pascal (ncols_dst 1..3, no fusion).
-// Loads q8_1 u and computes sum_u_neg32 = -32*sum(u) once per column across all rows_per_cuda_block,
-// eliminating both the second dp4a (at n=1) and the presub bit-twiddles (at n=2..3) per row.
-template <int ncols_dst, int rows_per_cuda_block, int vdr>
+template <int ncols_dst, int vdr>
+static __device__ __forceinline__ void p104_mmvq_q6_row(
+        const void * __restrict__ vx, const int row_kbx,
+        const int kqs, const int qh_offset, const int scale_offset, const int vh_shift,
+        const int (&u)[ncols_dst][QR6_K][vdr], const int (&sum_u_neg32)[ncols_dst][QR6_K],
+        const float (&d8)[ncols_dst][QR6_K], float * row_out) {
+    const block_q6_K * bq6_K = (const block_q6_K *) vx + row_kbx;
+    int vl[vdr];
+    int vh[vdr];
+    p104_load_ints_b2<vdr>(bq6_K->ql + 4 * kqs, vl);
+    p104_load_ints_b2<vdr>(bq6_K->qh + qh_offset, vh);
+    const float d6 = __half2float(__ldg(&bq6_K->d));
+    const int8_t * scales = bq6_K->scales + scale_offset;
+    float wf[QR6_K];
+#pragma unroll
+    for (int i = 0; i < QR6_K; ++i) {
+        const int sc = __ldg(scales + 4 * i);
+        wf[i] = d6 * (__int_as_float(P104_MMVQ_MAGIC_I + sc) - P104_MMVQ_MAGIC_F);
+    }
+
+#pragma unroll
+    for (int c = 0; c < ncols_dst; ++c) {
+        float row_sum = 0.0f;
+#pragma unroll
+        for (int i = 0; i < QR6_K; ++i) {
+            int sumi = sum_u_neg32[c][i];
+#pragma unroll
+            for (int j = 0; j < vdr; ++j) {
+                const int vil = (vl[j] >> (4 * i)) & 0x0F0F0F0F;
+                const int vih = (((vh[j] >> vh_shift) >> (4 * i)) << 4) & 0x30303030;
+                sumi = ggml_cuda_dp4a(vil | vih, u[c][i][j], sumi);
+            }
+            const float fsum = __int_as_float(sumi) - P104_MMVQ_MAGIC_F;
+            row_sum = fmaf(d8[c][i] * wf[i], fsum, row_sum);
+        }
+        row_out[c] += row_sum;
+    }
+}
+
+// p104 v15/v18: hoisted-y + single -32*sum(u) k-loop for Q6_K on Pascal (optional gate fusion when ncols_dst == 1).
+template <int ncols_dst, int rows_per_cuda_block, int vdr, bool has_fusion = false>
 static __device__ __forceinline__ void p104_mmvq_kloop_q6(
         const void * __restrict__ vx, const block_q8_1 * __restrict__ y,
         const int tid, const int blocks_per_row_x, const int blocks_per_iter,
         const int kbx_offset, const int stride_row_x, const uint32_t stride_col_y,
-        float (&tmp)[ncols_dst][rows_per_cuda_block]) {
+        float (&tmp)[ncols_dst][rows_per_cuda_block],
+        const void * __restrict__ vgate, const bool use_gate,
+        float (&tmp_gate)[ncols_dst][rows_per_cuda_block]) {
     constexpr int qk = ggml_cuda_type_traits<GGML_TYPE_Q6_K>::qk;
     constexpr int qi = ggml_cuda_type_traits<GGML_TYPE_Q6_K>::qi;
     const int kqs = vdr * (tid % (qi / vdr));
@@ -1337,36 +1380,30 @@ static __device__ __forceinline__ void p104_mmvq_kloop_q6(
 
 #pragma unroll
         for (int r = 0; r < rows_per_cuda_block; ++r) {
-            const block_q6_K * bq6_K = (const block_q6_K *) vx + (kbx_offset + r * stride_row_x + kbx);
-            int vl[vdr];
-            int vh[vdr];
-            p104_load_ints_b2<vdr>(bq6_K->ql + 4 * kqs, vl);
-            p104_load_ints_b2<vdr>(bq6_K->qh + qh_offset, vh);
-            const float d6 = __half2float(__ldg(&bq6_K->d));
-            const int8_t * scales = bq6_K->scales + scale_offset;
-            float wf[QR6_K];
-#pragma unroll
-            for (int i = 0; i < QR6_K; ++i) {
-                const int sc = __ldg(scales + 4 * i);
-                wf[i] = d6 * (__int_as_float(P104_MMVQ_MAGIC_I + sc) - P104_MMVQ_MAGIC_F);
-            }
-
+            const int row_kbx = kbx_offset + r * stride_row_x + kbx;
+            float row_acc[ncols_dst];
 #pragma unroll
             for (int c = 0; c < ncols_dst; ++c) {
-                float row_sum = 0.0f;
+                row_acc[c] = tmp[c][r];
+            }
+            p104_mmvq_q6_row<ncols_dst, vdr>(vx, row_kbx, kqs, qh_offset, scale_offset, vh_shift, u, sum_u_neg32, d8, row_acc);
 #pragma unroll
-                for (int i = 0; i < QR6_K; ++i) {
-                    int sumi = sum_u_neg32[c][i];
+            for (int c = 0; c < ncols_dst; ++c) {
+                tmp[c][r] = row_acc[c];
+            }
+            if constexpr (has_fusion) {
+                if (use_gate) {
+                    float gate_acc[ncols_dst];
 #pragma unroll
-                    for (int j = 0; j < vdr; ++j) {
-                        const int vil = (vl[j] >> (4 * i)) & 0x0F0F0F0F;
-                        const int vih = (((vh[j] >> vh_shift) >> (4 * i)) << 4) & 0x30303030;
-                        sumi = ggml_cuda_dp4a(vil | vih, u[c][i][j], sumi);
+                    for (int c = 0; c < ncols_dst; ++c) {
+                        gate_acc[c] = tmp_gate[c][r];
                     }
-                    const float fsum = __int_as_float(sumi) - P104_MMVQ_MAGIC_F;
-                    row_sum = fmaf(d8[c][i] * wf[i], fsum, row_sum);
+                    p104_mmvq_q6_row<ncols_dst, vdr>(vgate, row_kbx, kqs, qh_offset, scale_offset, vh_shift, u, sum_u_neg32, d8, gate_acc);
+#pragma unroll
+                    for (int c = 0; c < ncols_dst; ++c) {
+                        tmp_gate[c][r] = gate_acc[c];
+                    }
                 }
-                tmp[c][r] += row_sum;
             }
         }
     }
@@ -1627,7 +1664,8 @@ static __global__ void mul_mat_vec_q(
             vx, y, tid, blocks_per_row_x, blocks_per_iter, kbx_offset, stride_row_x, stride_col_y, tmp);
     } else if constexpr (table_id == MMVQ_PARAMETERS_PASCAL && !has_fusion && type == GGML_TYPE_Q6_K && ncols_dst == 1) {
         p104_mmvq_kloop_q6<ncols_dst, rows_per_cuda_block, vdr>(
-            vx, y, tid, blocks_per_row_x, blocks_per_iter, kbx_offset, stride_row_x, stride_col_y, tmp);
+            vx, y, tid, blocks_per_row_x, blocks_per_iter, kbx_offset, stride_row_x, stride_col_y, tmp,
+            vgate, use_gate, tmp_gate);
     } else {
     for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
         const int kby = kbx * (qk/QK8_1); // y block index that aligns with kbx
@@ -1771,7 +1809,7 @@ static __global__ void mul_mat_vec_q(
 // Grid: (ceil(nrows_x / c_rows_per_block), nchannels_dst)
 // Block: (warp_size, ncols_dst) - each warp handles one token independently.
 // No shared memory reduction needed since each warp works alone.
-template <ggml_type type, int c_rows_per_block, bool has_fusion = false, bool p104_wide = false>
+template <ggml_type type, int c_rows_per_block, bool has_fusion = false, int p104_mode = 0>
 __launch_bounds__(get_mmvq_mmid_max_batch_for_device<type>()*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q_moe(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion,
@@ -1787,17 +1825,13 @@ static __global__ void mul_mat_vec_q_moe(
 
     constexpr int qk  = ggml_cuda_type_traits<type>::qk;
     constexpr int qi  = ggml_cuda_type_traits<type>::qi;
-    constexpr bool use_p104_wide = p104_wide && mmvq_pascal_tuned(type);
-    constexpr int vdr = use_p104_wide
+    constexpr int active_p104_mode = mmvq_pascal_tuned(type) ? p104_mode : 0;
+    constexpr int vdr = (active_p104_mode == 1)
         ? (type == GGML_TYPE_Q6_K ? P104_Q6_VDR : 8)
-        : get_vdr_mmvq(type);
+        : (active_p104_mode == 2 ? 4 : get_vdr_mmvq(type));
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
 
-    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = use_p104_wide
-        ? (type == GGML_TYPE_Q4_K ? vec_dot_q4_K_q8_1_wide<true>
-         : type == GGML_TYPE_Q5_K ? vec_dot_q5_K_q8_1_wide<true>
-         : vec_dot_q6_K_q8_1_v<P104_Q6_VDR, false>)
-        : get_vec_dot_q_cuda(type);
+    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
 
     const bool shared_expert = has_fusion && fusion.shared_up && blockIdx.y == gridDim.y - 1;
     if (shared_expert) {
@@ -1848,19 +1882,27 @@ static __global__ void mul_mat_vec_q_moe(
     const int kbx_offset  = channel_x*stride_channel_x + row0*stride_row_x;
 
     // partial sum for each thread
-    float tmp[c_rows_per_block] = {0.0f};
-    float tmp_gate[c_rows_per_block] = {0.0f};
+    float tmp[1][c_rows_per_block] = {{0.0f}};
+    float tmp_gate[1][c_rows_per_block] = {{0.0f}};
 
-    for (int kbx = threadIdx.x / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
-        const int kby = kbx * (qk/QK8_1);
-        const int kqs = vdr * (threadIdx.x % (qi/vdr));
+    if constexpr (active_p104_mode != 0 && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K)) {
+        p104_mmvq_kloop_q45_n1<type, c_rows_per_block, has_fusion, vdr>(
+            vx, vgate, use_gate, y, threadIdx.x, blocks_per_row_x, blocks_per_iter, kbx_offset, stride_row_x, tmp, tmp_gate);
+    } else if constexpr (active_p104_mode == 1 && type == GGML_TYPE_Q6_K) {
+        p104_mmvq_kloop_q6<1, c_rows_per_block, P104_Q6_VDR, has_fusion>(
+            vx, y, threadIdx.x, blocks_per_row_x, blocks_per_iter, kbx_offset, stride_row_x, 0, tmp, vgate, use_gate, tmp_gate);
+    } else {
+        for (int kbx = threadIdx.x / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+            const int kby = kbx * (qk/QK8_1);
+            const int kqs = vdr * (threadIdx.x % (qi/vdr));
 
 #pragma unroll
-        for (int i = 0; i < c_rows_per_block; ++i) {
-            tmp[i] += vec_dot_q_cuda(vx, &y[kby], kbx_offset + i*stride_row_x + kbx, kqs);
-            if constexpr (has_fusion) {
-                if (use_gate) {
-                    tmp_gate[i] += vec_dot_q_cuda(vgate, &y[kby], kbx_offset + i*stride_row_x + kbx, kqs);
+            for (int i = 0; i < c_rows_per_block; ++i) {
+                tmp[0][i] += vec_dot_q_cuda(vx, &y[kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                if constexpr (has_fusion) {
+                    if (use_gate) {
+                        tmp_gate[0][i] += vec_dot_q_cuda(vgate, &y[kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                    }
                 }
             }
         }
@@ -1871,17 +1913,17 @@ static __global__ void mul_mat_vec_q_moe(
     // Warp-level reduction only - no shared memory needed
 #pragma unroll
     for (int i = 0; i < c_rows_per_block; ++i) {
-        tmp[i] = warp_reduce_sum<warp_size>(tmp[i]);
+        tmp[0][i] = warp_reduce_sum<warp_size>(tmp[0][i]);
         if constexpr (has_fusion) {
             if (use_gate) {
-                tmp_gate[i] = warp_reduce_sum<warp_size>(tmp_gate[i]);
+                tmp_gate[0][i] = warp_reduce_sum<warp_size>(tmp_gate[0][i]);
             }
         }
     }
 
     // Write results
     if (threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x)) {
-        float result = tmp[threadIdx.x];
+        float result = tmp[0][threadIdx.x];
         if constexpr (has_fusion) {
             const uint32_t bias_idx = channel_x*stride_channel_dst + row0 + threadIdx.x;
 
@@ -1894,7 +1936,7 @@ static __global__ void mul_mat_vec_q_moe(
                 result += x_bias[bias_idx];
             }
             if (use_gate) {
-                float gate_value = tmp_gate[threadIdx.x];
+                float gate_value = tmp_gate[0][threadIdx.x];
                 if constexpr (type == GGML_TYPE_NVFP4) {
                     if (gate_scale) {
                         gate_value *= gate_scale[channel_x];
@@ -2003,12 +2045,13 @@ static void mul_mat_vec_q_moe_launch(
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
                             fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
     const bool aligned16 = ((((uintptr_t) vx | (uintptr_t) fusion.gate | (uintptr_t) fusion.shared_up | (uintptr_t) fusion.shared_gate) & 15) == 0);
-    const bool use_p104_wide = (table_id == MMVQ_PARAMETERS_PASCAL) && (
-        (mmvq_pascal_wide(type) && ncols_x >= 2048 && aligned16) ||
-        (type == GGML_TYPE_Q6_K && ncols_x >= 512));
+    const int p104_mode = (table_id == MMVQ_PARAMETERS_PASCAL) ? (
+        (((mmvq_pascal_wide(type) && !(type == GGML_TYPE_Q5_K && has_fusion)) && ncols_x >= 2048 && aligned16) ||
+         (type == GGML_TYPE_Q6_K && ncols_x >= 512)) ? 1 :
+        (mmvq_pascal_wide(type) && ncols_x >= 512 && aligned16) ? 2 : 0) : 0;
 
-    auto launch_moe = [&](auto c_fusion, auto c_wide) {
-        ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, c_fusion(), c_wide()>, launch_params,
+    auto launch_moe = [&](auto c_fusion, auto c_mode) {
+        ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, c_fusion(), c_mode()>, launch_params,
             vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
             stride_row_x, stride_col_y, stride_col_dst,
             stride_channel_x, stride_channel_y, stride_channel_dst,
@@ -2016,23 +2059,37 @@ static void mul_mat_vec_q_moe_launch(
     };
     if constexpr (mmvq_pascal_tuned(type)) {
         if (has_fusion) {
-            if (use_p104_wide) {
-                launch_moe(std::true_type{}, std::true_type{});
-            } else {
-                launch_moe(std::true_type{}, std::false_type{});
+            if constexpr (type != GGML_TYPE_Q5_K) {
+                if (p104_mode == 1) {
+                    launch_moe(std::true_type{}, std::integral_constant<int, 1>{});
+                    return;
+                }
             }
+            if constexpr (mmvq_pascal_wide(type)) {
+                if (p104_mode == 2) {
+                    launch_moe(std::true_type{}, std::integral_constant<int, 2>{});
+                    return;
+                }
+            }
+            launch_moe(std::true_type{}, std::integral_constant<int, 0>{});
         } else {
-            if (use_p104_wide) {
-                launch_moe(std::false_type{}, std::true_type{});
-            } else {
-                launch_moe(std::false_type{}, std::false_type{});
+            if (p104_mode == 1) {
+                launch_moe(std::false_type{}, std::integral_constant<int, 1>{});
+                return;
             }
+            if constexpr (mmvq_pascal_wide(type)) {
+                if (p104_mode == 2) {
+                    launch_moe(std::false_type{}, std::integral_constant<int, 2>{});
+                    return;
+                }
+            }
+            launch_moe(std::false_type{}, std::integral_constant<int, 0>{});
         }
     } else {
         if (has_fusion) {
-            launch_moe(std::true_type{}, std::false_type{});
+            launch_moe(std::true_type{}, std::integral_constant<int, 0>{});
         } else {
-            launch_moe(std::false_type{}, std::false_type{});
+            launch_moe(std::false_type{}, std::integral_constant<int, 0>{});
         }
     }
 }
