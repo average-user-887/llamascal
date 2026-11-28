@@ -93,7 +93,7 @@ static constexpr __host__ __device__ int get_vdr_mmvq(ggml_type type) {
 
 // p104 k1: MMVQ variant with vdr 8, iqs in 0, 8, 16, 24 selects sub-block pair iqs/8 (32 contiguous quant bytes).
 // The min term uses an exact dp4a sum of the q8_1 values, as vec_dot_q4_K_q8_1 does.
-template <bool exact_min = true>
+template <bool exact_min = true, bool pair = false>
 static __device__ __forceinline__ float vec_dot_q4_K_q8_1_wide(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
@@ -124,6 +124,18 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1_wide(
     float sumf_d = 0.0f;
     float sumf_m = 0.0f;
 
+    // p104 v20 (pair): blocks 2*j, 2*j+1 as 9 aligned 8-byte loads (bq8_1 is at an even block index, host assert)
+    int w[2*(1 + QI8_1)];
+    if constexpr (pair) {
+        const int2 * p2 = (const int2 *) (bq8_1 + 2*j);
+#pragma unroll
+        for (int i = 0; i < 1 + QI8_1; ++i) {
+            const int2 t = __ldg(p2 + i);
+            w[2*i + 0] = t.x;
+            w[2*i + 1] = t.y;
+        }
+    }
+
 #pragma unroll
     for (int i = 0; i < QR4_K; ++i) {
         const block_q8_1 * bq8i = bq8_1 + 2*j + i;
@@ -133,14 +145,24 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1_wide(
         int sumi_m = 0;
 #pragma unroll
         for (int l = 0; l < QI8_1; ++l) {
-            const int u = __ldg(q8 + l);
+            int u;
+            if constexpr (pair) {
+                u = w[i*(1 + QI8_1) + 1 + l];
+            } else {
+                u = __ldg(q8 + l);
+            }
             sumi_d = ggml_cuda_dp4a((v[l] >> (4*i)) & 0x0F0F0F0F, u, sumi_d);
             if constexpr (exact_min) {
                 sumi_m = ggml_cuda_dp4a(0x01010101, u, sumi_m);
             }
         }
 
-        const float2 ds8f = __half22float2(__ldg(&bq8i->ds));
+        float2 ds8f;
+        if constexpr (pair) {
+            ds8f = __half22float2(*(const half2 *) &w[i*(1 + QI8_1)]);
+        } else {
+            ds8f = __half22float2(__ldg(&bq8i->ds));
+        }
         sumf_d += ds8f.x * (sc[i] * sumi_d);
         if constexpr (exact_min) {
             sumf_m += ds8f.x * (sumi_m * m[i]);
@@ -387,6 +409,17 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_v(
 #endif
 #ifndef P104_Q8_PAIR_N3
 #define P104_Q8_PAIR_N3 1
+#endif
+// p104 v20: the same paired 8-byte q8_1 loads (two adjacent 36-byte blocks at an even block index) for
+// Q4_K n=1 (p104_mmvq_kloop_q45_n1), Q4_K n=2 (vec_dot_q4_K_q8_1_wide) and Q5_K n=3 (p104_mmvq_kloop_q45).
+#ifndef P104_Q8_PAIR_N1
+#define P104_Q8_PAIR_N1 0
+#endif
+#ifndef P104_Q8_PAIR_N2
+#define P104_Q8_PAIR_N2 1
+#endif
+#ifndef P104_Q8_PAIR_Q5N3
+#define P104_Q8_PAIR_Q5N3 0
 #endif
 #ifndef P104_RPB_N48
 #define P104_RPB_N48 1
@@ -800,7 +833,9 @@ static constexpr __device__ vec_dot_q_cuda_t get_vec_dot_q_cuda_tbl(ggml_type ty
     }
     if (table_id == MMVQ_PARAMETERS_PASCAL && ncols_dst <= P104_WIDE_MAX_NCOLS) {
         switch (type) {
-            case GGML_TYPE_Q4_K: return ncols_dst >= P104_DS_MINCOLS ? vec_dot_q4_K_q8_1_wide<false> : vec_dot_q4_K_q8_1_wide<true>;
+            case GGML_TYPE_Q4_K: return ncols_dst >= P104_DS_MINCOLS ? vec_dot_q4_K_q8_1_wide<false>
+                                      : (P104_Q8_PAIR_N2 && ncols_dst == 2 && !small_k) ? vec_dot_q4_K_q8_1_wide<true, true>
+                                      : vec_dot_q4_K_q8_1_wide<true>;
             case GGML_TYPE_Q5_K: return ncols_dst >= P104_DS_MINCOLS ? vec_dot_q5_K_q8_1_wide<false> : vec_dot_q5_K_q8_1_wide<true>;
             default: break;
         }
@@ -1298,6 +1333,17 @@ static __device__ __forceinline__ void p104_mmvq_kloop_q45_n1(
         int   u[2][vdr];
         float d8[2];
         float fsum_m[2];
+        int   w[2*(1 + QI8_1)];
+        if constexpr (P104_Q8_PAIR_N1 && type == GGML_TYPE_Q4_K) {
+            // blocks 2*j_sub, 2*j_sub+1: ds0 q0[0..7] ds1 q1[0..7]; even block index + 8-byte aligned y (host assert)
+            const int2 * p2 = (const int2 *) &y[kby + 2 * j_sub];
+#pragma unroll
+            for (int i = 0; i < 1 + QI8_1; ++i) {
+                const int2 t = __ldg(p2 + i);
+                w[2*i + 0] = t.x;
+                w[2*i + 1] = t.y;
+            }
+        }
 #pragma unroll
         for (int i_sub = 0; i_sub < 2; ++i_sub) {
             const block_q8_1 * bq8i = &y[kby + 2 * j_sub + i_sub];
@@ -1305,11 +1351,21 @@ static __device__ __forceinline__ void p104_mmvq_kloop_q45_n1(
             int sumi_m = P104_MMVQ_MAGIC_I;
 #pragma unroll
             for (int l = 0; l < vdr; ++l) {
-                const int uv = __ldg(q8 + l);
+                int uv;
+                if constexpr (P104_Q8_PAIR_N1 && type == GGML_TYPE_Q4_K) {
+                    uv = w[i_sub*(1 + QI8_1) + 1 + l];
+                } else {
+                    uv = __ldg(q8 + l);
+                }
                 u[i_sub][l] = uv;
                 sumi_m = ggml_cuda_dp4a(0x01010101, uv, sumi_m);
             }
-            const float d8v = __low2float(__ldg(&bq8i->ds));
+            float d8v;
+            if constexpr (P104_Q8_PAIR_N1 && type == GGML_TYPE_Q4_K) {
+                d8v = __half2float(__ushort_as_half((unsigned short) (w[i_sub*(1 + QI8_1)] & 0xFFFF)));
+            } else {
+                d8v = __low2float(__ldg(&bq8i->ds));
+            }
             d8[i_sub] = d8v;
             fsum_m[i_sub] = d8v * (__int_as_float(sumi_m) - P104_MMVQ_MAGIC_F);
         }
@@ -1497,6 +1553,21 @@ static __device__ __forceinline__ void p104_mmvq_kloop_q45(
 
         float d8[ncols_dst][2];
         float fsum_m[ncols_dst][2];
+        // p104 v20 (pair): Q5_K n=3 keeps each column's q8_1 block pair in registers, loaded as 9 aligned 8-byte loads
+        constexpr bool pair = P104_Q8_PAIR_Q5N3 && type == GGML_TYPE_Q5_K && ncols_dst == 3;
+        int w[pair ? ncols_dst : 1][2*(1 + QI8_1)];
+        if constexpr (pair) {
+#pragma unroll
+            for (int c = 0; c < ncols_dst; ++c) {
+                const int2 * p2 = (const int2 *) &y[c * stride_col_y + kby + 2 * j_sub];
+#pragma unroll
+                for (int i = 0; i < 1 + QI8_1; ++i) {
+                    const int2 t = __ldg(p2 + i);
+                    w[c][2*i + 0] = t.x;
+                    w[c][2*i + 1] = t.y;
+                }
+            }
+        }
 #pragma unroll
         for (int c = 0; c < ncols_dst; ++c) {
 #pragma unroll
@@ -1506,9 +1577,10 @@ static __device__ __forceinline__ void p104_mmvq_kloop_q45(
                 int sumi_m = P104_MMVQ_MAGIC_I;
 #pragma unroll
                 for (int l = 0; l < QI8_1; ++l) {
-                    sumi_m = ggml_cuda_dp4a(0x01010101, __ldg(q8 + l), sumi_m);
+                    sumi_m = ggml_cuda_dp4a(0x01010101, pair ? w[pair ? c : 0][i_sub*(1 + QI8_1) + 1 + l] : __ldg(q8 + l), sumi_m);
                 }
-                const float d8v = __low2float(__ldg(&bq8i->ds));
+                const float d8v = pair ? __half2float(__ushort_as_half((unsigned short) (w[pair ? c : 0][i_sub*(1 + QI8_1)] & 0xFFFF)))
+                                       : __low2float(__ldg(&bq8i->ds));
                 d8[c][i_sub] = d8v;
                 fsum_m[c][i_sub] = d8v * (__int_as_float(sumi_m) - P104_MMVQ_MAGIC_F);
             }
@@ -1572,7 +1644,7 @@ static __device__ __forceinline__ void p104_mmvq_kloop_q45(
                     int sumi_d = P104_MMVQ_MAGIC_I;
 #pragma unroll
                     for (int l = 0; l < QI8_1; ++l) {
-                        const int u = __ldg(q8 + l);
+                        const int u = pair ? w[pair ? c : 0][i_sub*(1 + QI8_1) + 1 + l] : __ldg(q8 + l);
                         int vl = (v[l] >> (4 * i_sub)) & 0x0F0F0F0F;
                         if constexpr (type == GGML_TYPE_Q5_K) {
                             vl |= (vh[l] << (4 - i_sub)) & 0x10101010;
@@ -2276,7 +2348,14 @@ static void mul_mat_vec_q_switch_ncols_dst(
 
     // p104 v19: the Q4_K 3-column path reads q8_1 block pairs with 8-byte loads. y rows are padded to
     // MATRIX_ROW_PADDING (16 blocks) and pool buffers are >= 128-byte aligned, so this always holds.
-    if (P104_Q8_PAIR_N3 && table_id == MMVQ_PARAMETERS_PASCAL && type == GGML_TYPE_Q4_K && ncols_dst == 3 && !has_ids) {
+    if (table_id == MMVQ_PARAMETERS_PASCAL && !has_ids &&
+        ((P104_Q8_PAIR_N3 && type == GGML_TYPE_Q4_K && ncols_dst == 3) || (P104_Q8_PAIR_N2 && type == GGML_TYPE_Q4_K && ncols_dst == 2) ||
+         (P104_Q8_PAIR_Q5N3 && type == GGML_TYPE_Q5_K && ncols_dst == 3))) {
+        GGML_ASSERT(((uintptr_t) vy & 7) == 0 && ((stride_col_y | stride_channel_y | stride_sample_y) & 1) == 0 &&
+                    "p104 q8_1 pair loads need 8-byte aligned y and even block strides");
+    }
+    // Q4_K n=1 pair loads also run with ids + gate fusion (p104_mmvq_kloop_q45_n1)
+    if (P104_Q8_PAIR_N1 && table_id == MMVQ_PARAMETERS_PASCAL && type == GGML_TYPE_Q4_K && ncols_dst == 1) {
         GGML_ASSERT(((uintptr_t) vy & 7) == 0 && ((stride_col_y | stride_channel_y | stride_sample_y) & 1) == 0 &&
                     "p104 q8_1 pair loads need 8-byte aligned y and even block strides");
     }
