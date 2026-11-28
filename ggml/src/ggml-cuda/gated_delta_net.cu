@@ -505,7 +505,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
         }
     }
     const auto & dev_info = ggml_cuda_info().devices[ctx.device];
-    if (dev_info.warp_size == 32 && S_v == 128 && !kda && n_tokens >= 16 &&
+    if (dev_info.warp_size == 32 && S_v == 128 && !kda && n_tokens >= 1 &&
             (sq1 & 3) == 0 && (sq2 & 3) == 0 && (sq3 & 3) == 0 && (state_slot_stride & 3) == 0 &&
             ((((uintptr_t) q_d | (uintptr_t) k_d | (uintptr_t) s_d | (uintptr_t) state_d)) & 15) == 0) {
         int num_warps = 4;
