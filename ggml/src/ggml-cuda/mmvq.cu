@@ -373,6 +373,21 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_v(
 #ifndef P104_NW_N48
 #define P104_NW_N48 2
 #endif
+// p104 v19: Q4_K at exactly 3 columns (MTP verify width). Launch shape, launch-bounds min blocks per SM
+// (1 = compiler picks registers) and paired 8-byte q8_1 loads (two adjacent 36-byte blocks are 72 bytes,
+// 8-byte aligned at an even block index: 9 LDG.64 instead of 18 LDG.32 per column and k-step).
+#ifndef P104_NW_Q4_N3
+#define P104_NW_Q4_N3 P104_NW_N23
+#endif
+#ifndef P104_RPB_Q4_N3
+#define P104_RPB_Q4_N3 P104_RPB_N23
+#endif
+#ifndef P104_Q4_N3_MINB
+#define P104_Q4_N3_MINB 1
+#endif
+#ifndef P104_Q8_PAIR_N3
+#define P104_Q8_PAIR_N3 1
+#endif
 #ifndef P104_RPB_N48
 #define P104_RPB_N48 1
 #endif
@@ -955,6 +970,9 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
             }
             return type == GGML_TYPE_Q6_K ? P104_NW_Q6 : P104_NW;
         }
+        if (ncols_dst == 3 && type == GGML_TYPE_Q4_K && !small_k) {
+            return P104_NW_Q4_N3;
+        }
         if (ncols_dst >= 2 && ncols_dst <= 3 && mmvq_pascal_tuned(type)) {
             return type == GGML_TYPE_Q6_K ? P104_NW_Q6_N23 : P104_NW_N23;
         }
@@ -986,6 +1004,9 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
             return 4;
         }
         return type == GGML_TYPE_Q6_K ? P104_RPB_Q6 : P104_RPB;
+    }
+    if (table_id == MMVQ_PARAMETERS_PASCAL && ncols_dst == 3 && type == GGML_TYPE_Q4_K && !small_k) {
+        return P104_RPB_Q4_N3;
     }
     if (table_id == MMVQ_PARAMETERS_PASCAL && ncols_dst >= 2 && ncols_dst <= 3 && mmvq_pascal_tuned(type)) {
         return type == GGML_TYPE_Q6_K ? P104_RPB_Q6_N23 : P104_RPB_N23;
@@ -1102,10 +1123,28 @@ static __device__ __forceinline__ void p104_mmvq_kloop_q4_col(
 
 #pragma unroll
         for (int c = 0; c < ncols_dst; ++c) {
+            // q8_1 blocks 2*j_sub and 2*j_sub+1 of this column: ds0 q0[0..7] ds1 q1[0..7] (18 ints)
+            int w[2*(1 + QI8_1)];
+            const block_q8_1 * bq8p = &y[c * stride_col_y + kby + 2 * j_sub];
+            if constexpr (P104_Q8_PAIR_N3) {
+                // even block index + 8-byte aligned y (asserted on the host): 9 aligned 8-byte loads
+                const int2 * p2 = (const int2 *) bq8p;
+#pragma unroll
+                for (int i = 0; i < 1 + QI8_1; ++i) {
+                    const int2 t = __ldg(p2 + i);
+                    w[2*i + 0] = t.x;
+                    w[2*i + 1] = t.y;
+                }
+            } else {
+                const int * p1 = (const int *) bq8p;
+#pragma unroll
+                for (int i = 0; i < 2*(1 + QI8_1); ++i) {
+                    w[i] = __ldg(p1 + i);
+                }
+            }
 #pragma unroll
             for (int i_sub = 0; i_sub < 2; ++i_sub) {
-                const block_q8_1 * bq8i = &y[c * stride_col_y + kby + 2 * j_sub + i_sub];
-                const int * q8 = (const int *) bq8i->qs;
+                const int * q8w = w + i_sub*(1 + QI8_1) + 1;
                 int sumi_m = P104_MMVQ_MAGIC_I;
                 int sumi_d[rows_per_cuda_block];
 #pragma unroll
@@ -1114,14 +1153,15 @@ static __device__ __forceinline__ void p104_mmvq_kloop_q4_col(
                 }
 #pragma unroll
                 for (int l = 0; l < QI8_1; ++l) {
-                    const int u = __ldg(q8 + l);
+                    const int u = q8w[l];
                     sumi_m = ggml_cuda_dp4a(0x01010101, u, sumi_m);
 #pragma unroll
                     for (int r = 0; r < rows_per_cuda_block; ++r) {
                         sumi_d[r] = ggml_cuda_dp4a((v[r][l] >> (4 * i_sub)) & 0x0F0F0F0F, u, sumi_d[r]);
                     }
                 }
-                const float d8v = __low2float(__ldg(&bq8i->ds));
+                const int dsw = w[i_sub*(1 + QI8_1)];
+                const float d8v = __half2float(__ushort_as_half((unsigned short) (dsw & 0xFFFF)));
                 const float fm  = d8v * (__int_as_float(sumi_m) - P104_MMVQ_MAGIC_F);
 #pragma unroll
                 for (int r = 0; r < rows_per_cuda_block; ++r) {
@@ -1445,8 +1485,13 @@ static __device__ __forceinline__ void p104_mmvq_kloop_q45(
     }
 }
 
+static constexpr __host__ __device__ int mmvq_min_blocks(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id, bool has_fusion, bool small_k) {
+    return table_id == MMVQ_PARAMETERS_PASCAL && type == GGML_TYPE_Q4_K && ncols_dst == 3 && !has_fusion && !small_k ? P104_Q4_N3_MINB : 1;
+}
+
 template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false, bool has_ids = false>
-__launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters)*ggml_cuda_get_physical_warp_size(), 1)
+__launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters)*ggml_cuda_get_physical_warp_size(),
+                  mmvq_min_blocks(type, ncols_dst, get_device_table_id(), has_fusion, small_k))
 static __global__ void mul_mat_vec_q(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, float * dst_ptr,
         const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_y,
@@ -2099,6 +2144,13 @@ static void mul_mat_vec_q_switch_ncols_dst(
     if (table_id == MMVQ_PARAMETERS_PASCAL && mmvq_pascal_wide(type) && ncols_dst <= P104_WIDE_MAX_NCOLS && !(ncols_dst == 1 && should_use_small_k(1))) {
         GGML_ASSERT((((uintptr_t) vx | (uintptr_t) fusion.gate | (uintptr_t) fusion.shared_up | (uintptr_t) fusion.shared_gate) & 15) == 0 &&
                     "p104 wide mmvq path needs 16-byte aligned quantized weights");
+    }
+
+    // p104 v19: the Q4_K 3-column path reads q8_1 block pairs with 8-byte loads. y rows are padded to
+    // MATRIX_ROW_PADDING (16 blocks) and pool buffers are >= 128-byte aligned, so this always holds.
+    if (P104_Q8_PAIR_N3 && table_id == MMVQ_PARAMETERS_PASCAL && type == GGML_TYPE_Q4_K && ncols_dst == 3 && !has_ids) {
+        GGML_ASSERT(((uintptr_t) vy & 7) == 0 && ((stride_col_y | stride_channel_y | stride_sample_y) & 1) == 0 &&
+                    "p104 q8_1 pair loads need 8-byte aligned y and even block strides");
     }
 
     if (has_ids && ncols_dst > 1) {
