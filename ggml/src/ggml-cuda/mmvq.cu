@@ -419,7 +419,7 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_v(
 #define P104_Q8_PAIR_N2 1
 #endif
 #ifndef P104_Q8_PAIR_Q5N3
-#define P104_Q8_PAIR_Q5N3 0
+#define P104_Q8_PAIR_Q5N3 1
 #endif
 #ifndef P104_RPB_N48
 #define P104_RPB_N48 1
