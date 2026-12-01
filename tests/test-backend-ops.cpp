@@ -14203,6 +14203,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             }
         }
     }
+    // p104 v20: square small-K shapes (k < 2048: single-warp small_k n=1 k-loop)
+    for (int64_t mk : {2048, 1024}) {
+        for (int n : {1, 2, 3}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, mk, n, mk, {1, 1}, {1, 1}));
+        }
+    }
     // p104 k1: fused gate/up + SWIGLU decode (ffn_gate/ffn_up 4096 -> 12288)
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_K, GGML_GLU_OP_SWIGLU, 1, 12288, 4096,
         false, 1, 1, false, false, true, false, {1, 1}));
