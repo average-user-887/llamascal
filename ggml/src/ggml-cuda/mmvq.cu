@@ -421,6 +421,9 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_v(
 #ifndef P104_Q8_PAIR_N2
 #define P104_Q8_PAIR_N2 1
 #endif
+#ifndef P104_Q8_PAIR_Q5N2
+#define P104_Q8_PAIR_Q5N2 1
+#endif
 #ifndef P104_Q8_PAIR_Q5N3
 #define P104_Q8_PAIR_Q5N3 1
 #endif
@@ -1557,7 +1560,7 @@ static __device__ __forceinline__ void p104_mmvq_kloop_q45(
         float d8[ncols_dst][2];
         float fsum_m[ncols_dst][2];
         // p104 v20 (pair): Q5_K n=3 keeps each column's q8_1 block pair in registers, loaded as 9 aligned 8-byte loads
-        constexpr bool pair = P104_Q8_PAIR_Q5N3 && type == GGML_TYPE_Q5_K && ncols_dst == 3;
+        constexpr bool pair = type == GGML_TYPE_Q5_K && ((P104_Q8_PAIR_Q5N3 && ncols_dst == 3) || (P104_Q8_PAIR_Q5N2 && ncols_dst == 2)); // v22a (2D): +n=2
         int w[pair ? ncols_dst : 1][2*(1 + QI8_1)];
         if constexpr (pair) {
 #pragma unroll
@@ -2355,7 +2358,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
     // MATRIX_ROW_PADDING (16 blocks) and pool buffers are >= 128-byte aligned, so this always holds.
     if (table_id == MMVQ_PARAMETERS_PASCAL && !has_ids &&
         ((P104_Q8_PAIR_N3 && type == GGML_TYPE_Q4_K && ncols_dst == 3) || (P104_Q8_PAIR_N2 && type == GGML_TYPE_Q4_K && ncols_dst == 2) ||
-         (P104_Q8_PAIR_Q5N3 && type == GGML_TYPE_Q5_K && ncols_dst == 3))) {
+         (P104_Q8_PAIR_Q5N3 && type == GGML_TYPE_Q5_K && ncols_dst == 3) || (P104_Q8_PAIR_Q5N2 && type == GGML_TYPE_Q5_K && ncols_dst == 2))) {
         GGML_ASSERT(((uintptr_t) vy & 7) == 0 && ((stride_col_y | stride_channel_y | stride_sample_y) & 1) == 0 &&
                     "p104 q8_1 pair loads need 8-byte aligned y and even block strides");
     }
