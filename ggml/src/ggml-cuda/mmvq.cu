@@ -1334,7 +1334,7 @@ static __device__ __forceinline__ void p104_mmvq_kloop_q45_n1(
         float d8[2];
         float fsum_m[2];
         int   w[2*(1 + QI8_1)];
-        if constexpr (P104_Q8_PAIR_N1 && type == GGML_TYPE_Q4_K) {
+        if constexpr (P104_Q8_PAIR_N1 && vdr == QI8_1 && type == GGML_TYPE_Q4_K) {
             // blocks 2*j_sub, 2*j_sub+1: ds0 q0[0..7] ds1 q1[0..7]; even block index + 8-byte aligned y (host assert)
             const int2 * p2 = (const int2 *) &y[kby + 2 * j_sub];
 #pragma unroll
@@ -1352,7 +1352,7 @@ static __device__ __forceinline__ void p104_mmvq_kloop_q45_n1(
 #pragma unroll
             for (int l = 0; l < vdr; ++l) {
                 int uv;
-                if constexpr (P104_Q8_PAIR_N1 && type == GGML_TYPE_Q4_K) {
+                if constexpr (P104_Q8_PAIR_N1 && vdr == QI8_1 && type == GGML_TYPE_Q4_K) {
                     uv = w[i_sub*(1 + QI8_1) + 1 + l];
                 } else {
                     uv = __ldg(q8 + l);
@@ -1361,7 +1361,7 @@ static __device__ __forceinline__ void p104_mmvq_kloop_q45_n1(
                 sumi_m = ggml_cuda_dp4a(0x01010101, uv, sumi_m);
             }
             float d8v;
-            if constexpr (P104_Q8_PAIR_N1 && type == GGML_TYPE_Q4_K) {
+            if constexpr (P104_Q8_PAIR_N1 && vdr == QI8_1 && type == GGML_TYPE_Q4_K) {
                 d8v = __half2float(__ushort_as_half((unsigned short) (w[i_sub*(1 + QI8_1)] & 0xFFFF)));
             } else {
                 d8v = __low2float(__ldg(&bq8i->ds));
@@ -2354,6 +2354,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
         GGML_ASSERT(((uintptr_t) vy & 7) == 0 && ((stride_col_y | stride_channel_y | stride_sample_y) & 1) == 0 &&
                     "p104 q8_1 pair loads need 8-byte aligned y and even block strides");
     }
+    // p104 v22a (2A): the device k-loop only uses pair loads for vdr == QI8_1 (small_k/MoE instantiate vdr = 4); this assert is a superset.
     // Q4_K n=1 pair loads also run with ids + gate fusion (p104_mmvq_kloop_q45_n1)
     if (P104_Q8_PAIR_N1 && table_id == MMVQ_PARAMETERS_PASCAL && type == GGML_TYPE_Q4_K && ncols_dst == 1) {
         GGML_ASSERT(((uintptr_t) vy & 7) == 0 && ((stride_col_y | stride_channel_y | stride_sample_y) & 1) == 0 &&
