@@ -379,6 +379,9 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_v(
 #ifndef P104_RPB_Q6_N23
 #define P104_RPB_Q6_N23 4
 #endif
+#ifndef P104_Q6_KLOOP_N23
+#define P104_Q6_KLOOP_N23 1
+#endif
 #ifndef P104_Q6_VDR_N23
 #define P104_Q6_VDR_N23 2
 #endif
@@ -1804,7 +1807,9 @@ static __global__ void mul_mat_vec_q(
                          ncols_dst <= P104_WIDE_MAX_NCOLS) {
         p104_mmvq_kloop_q45<type, ncols_dst, rows_per_cuda_block>(
             vx, y, tid, blocks_per_row_x, blocks_per_iter, kbx_offset, stride_row_x, stride_col_y, tmp);
-    } else if constexpr (table_id == MMVQ_PARAMETERS_PASCAL && !has_fusion && type == GGML_TYPE_Q6_K && ncols_dst == 1) {
+    } else if constexpr (table_id == MMVQ_PARAMETERS_PASCAL && !has_fusion && type == GGML_TYPE_Q6_K &&
+                         (ncols_dst == 1 || (P104_Q6_KLOOP_N23 && ncols_dst <= 3 && !small_k))) {
+        // p104 v22a (2C): weight-reuse k-loop also for 2..3 columns (loads each block_q6_K once for all columns)
         p104_mmvq_kloop_q6<ncols_dst, rows_per_cuda_block, vdr>(
             vx, y, tid, blocks_per_row_x, blocks_per_iter, kbx_offset, stride_row_x, stride_col_y, tmp,
             vgate, use_gate, tmp_gate);
