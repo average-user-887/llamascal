@@ -12188,6 +12188,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // p104 v22a: Pascal Q6_K n=2..3 weight-reuse k-loop and Q5_K n=2 paired q8_1 loads (decode/verify shapes, k multiple of 256)
+    for (ggml_type type_a : { GGML_TYPE_Q5_K, GGML_TYPE_Q6_K }) {
+        for (auto mk : std::vector<std::pair<int64_t, int64_t>>{{12288, 4096}, {4096, 12288}, {4096, 4096}, {1024, 4096}, {4097, 4096}, {4096, 1024}}) {
+            for (int n : {2, 3}) {
+                test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, mk.first, n, mk.second, { 1, 1 }, { 1, 1 }));
+            }
+        }
+    }
+
     // The SYCL backend picks between one and two output rows per subgroup by row count when there
     // are two destination columns (Q4_K_MMVQ_ROW_PAIR_MIN_NROWS in ggml-sycl/mmvq.cpp). Cover both
     // sides of that boundary, including an odd row count above it for the row-pair tail.
