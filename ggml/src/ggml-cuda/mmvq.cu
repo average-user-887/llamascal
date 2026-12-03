@@ -436,15 +436,6 @@ static constexpr __host__ __device__ bool mmvq_pascal_tuned(ggml_type type) {
     return mmvq_pascal_wide(type) || type == GGML_TYPE_Q6_K;
 }
 
-#ifndef P104_Q8_VDR
-#define P104_Q8_VDR 4
-#endif
-#ifndef P104_NW_Q8
-#define P104_NW_Q8 2
-#endif
-#ifndef P104_RPB_Q8
-#define P104_RPB_Q8 2
-#endif
 #ifndef P104_Q40_VDR
 #define P104_Q40_VDR 4
 #endif
@@ -843,9 +834,6 @@ static constexpr __host__ __device__ int get_vdr_mmvq_tbl(ggml_type type, mmvq_p
     if (table_id == MMVQ_PARAMETERS_PASCAL && ncols_dst == 1 && type == GGML_TYPE_Q4_0) {
         return P104_Q40_VDR;
     }
-    if (!small_k && table_id == MMVQ_PARAMETERS_PASCAL && ncols_dst <= 2 && type == GGML_TYPE_Q8_0) {
-        return P104_Q8_VDR;
-    }
     if (small_k && !(table_id == MMVQ_PARAMETERS_PASCAL && ncols_dst == 1 && mmvq_pascal_tuned(type))) {
         return get_vdr_mmvq(type);
     }
@@ -1030,14 +1018,6 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
         if (type == GGML_TYPE_Q4_0 && ncols_dst == 1) {
             return small_k ? 1 : P104_NW_Q40;
         }
-        if (!small_k && type == GGML_TYPE_Q8_0) {
-            if (ncols_dst == 1) {
-                return P104_NW_Q8;
-            }
-            if (ncols_dst == 2) {
-                return P104_NW_N23;
-            }
-        }
         if (ncols_dst == 1 && mmvq_pascal_tuned(type)) {
             if (small_k) {
                 return 1;
@@ -1075,17 +1055,6 @@ static constexpr __host__ __device__ bool mmvq_two_rows_ncols1(ggml_type type) {
 static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int ncols_dst, int table_id, bool small_k = false, int nwarps = 1) {
     if (table_id == MMVQ_PARAMETERS_PASCAL && type == GGML_TYPE_Q4_0 && ncols_dst == 1) {
         return small_k ? 4 : P104_RPB_Q40;
-    }
-    if (table_id == MMVQ_PARAMETERS_PASCAL && type == GGML_TYPE_Q8_0) {
-        if (small_k && ncols_dst == 1) {
-            return 1;
-        }
-        if (!small_k && ncols_dst == 1) {
-            return P104_RPB_Q8;
-        }
-        if (!small_k && ncols_dst == 2) {
-            return P104_RPB_N23;
-        }
     }
     if (table_id == MMVQ_PARAMETERS_PASCAL && ncols_dst == 1 && mmvq_pascal_tuned(type)) {
         if (small_k) {
@@ -1732,53 +1701,6 @@ static __device__ __forceinline__ void p104_load_ints_b2_safe(const uint8_t * p,
 }
 
 template <int ncols_dst, int rows_per_cuda_block, int vdr>
-static __device__ __forceinline__ void p104_mmvq_kloop_q8(
-        const void * GGML_CUDA_RESTRICT vx, const block_q8_1 * GGML_CUDA_RESTRICT y,
-        const int tid, const int blocks_per_row_x, const int blocks_per_iter,
-        const int kbx_offset, const uint32_t stride_row_x, const uint32_t stride_col_y,
-        float (&tmp)[ncols_dst][rows_per_cuda_block]) {
-    constexpr int qk = QK8_0;
-    constexpr int qi = QI8_0;
-    const int kqs = vdr * (tid % (qi / vdr));
-
-    for (int kbx = tid / (qi / vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
-        const int kby = kbx * (qk / QK8_1);
-
-        int   u[ncols_dst][vdr];
-        float d8[ncols_dst];
-#pragma unroll
-        for (int c = 0; c < ncols_dst; ++c) {
-            const block_q8_1 * bq8_1 = y + c * stride_col_y + kby;
-            d8[c] = __half2float(__low2half(__ldg(&bq8_1->ds)));
-            const int * q8 = (const int *) bq8_1->qs + kqs;
-#pragma unroll
-            for (int l = 0; l < vdr; ++l) {
-                u[c][l] = __ldg(q8 + l);
-            }
-        }
-
-#pragma unroll
-        for (int r = 0; r < rows_per_cuda_block; ++r) {
-            const block_q8_0 * bq8_0 = ((const block_q8_0 *) vx) + kbx_offset + r * stride_row_x + kbx;
-            const float d0 = __half2float(__ldg(&bq8_0->d));
-            int v[vdr];
-            p104_load_ints_b2_safe<vdr>((const uint8_t *) (bq8_0->qs + 4 * kqs), v);
-
-#pragma unroll
-            for (int c = 0; c < ncols_dst; ++c) {
-                int sumi = P104_MMVQ_MAGIC_I;
-#pragma unroll
-                for (int l = 0; l < vdr; ++l) {
-                    sumi = ggml_cuda_dp4a(v[l], u[c][l], sumi);
-                }
-                const float fd = __int_as_float(sumi) - P104_MMVQ_MAGIC_F;
-                tmp[c][r] = fmaf(d0 * d8[c], fd, tmp[c][r]);
-            }
-        }
-    }
-}
-
-template <int ncols_dst, int rows_per_cuda_block, int vdr>
 static __device__ __forceinline__ void p104_mmvq_kloop_q40(
         const void * GGML_CUDA_RESTRICT vx, const block_q8_1 * GGML_CUDA_RESTRICT y,
         const int tid, const int blocks_per_row_x, const int blocks_per_iter,
@@ -1976,9 +1898,6 @@ static __global__ void mul_mat_vec_q(
         p104_mmvq_kloop_q6<ncols_dst, rows_per_cuda_block, vdr>(
             vx, y, tid, blocks_per_row_x, blocks_per_iter, kbx_offset, stride_row_x, stride_col_y, tmp,
             vgate, use_gate, tmp_gate);
-    } else if constexpr (table_id == MMVQ_PARAMETERS_PASCAL && !has_fusion && !small_k && type == GGML_TYPE_Q8_0 && ncols_dst <= 2) {
-        p104_mmvq_kloop_q8<ncols_dst, rows_per_cuda_block, vdr>(
-            vx, y, tid, blocks_per_row_x, blocks_per_iter, kbx_offset, stride_row_x, stride_col_y, tmp);
     } else if constexpr (table_id == MMVQ_PARAMETERS_PASCAL && !has_fusion && type == GGML_TYPE_Q4_0 && ncols_dst == 1) {
         p104_mmvq_kloop_q40<ncols_dst, rows_per_cuda_block, vdr>(
             vx, y, tid, blocks_per_row_x, blocks_per_iter, kbx_offset, stride_row_x, stride_col_y, tmp);
@@ -2457,9 +2376,6 @@ static void mul_mat_vec_q_switch_ncols_dst(
         // Trigger when the full thread block covers all K blocks in a single loop iteration and few threads remain idle.
         const int  nwarps = calc_nwarps(type, c_ncols_dst, table_id == MMVQ_PARAMETERS_PASCAL ? MMVQ_PARAMETERS_GENERIC : table_id);
         bool       use    = nwarps > 1 && blocks_per_row_x < nwarps * blocks_per_iter_1warp;
-        if (table_id == MMVQ_PARAMETERS_PASCAL && type == GGML_TYPE_Q8_0 && c_ncols_dst <= 2 && blocks_per_row_x <= 32) {
-            use = true;
-        }
 
         constexpr std::array<ggml_type, 2> iq_slow_turing = {
             GGML_TYPE_IQ3_XXS,
