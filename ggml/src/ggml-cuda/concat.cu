@@ -139,6 +139,142 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
     }
 }
 
+// Zero-SMEM, zero-barrier kernel for dim == 0 when ne0 is small (<= 32, e.g. decode/MTP),
+// src0 & dst are contiguous along dim 0, and src1 is contiguous along dim 1.
+template <typename T>
+static __global__ void __launch_bounds__(256)
+concat_dim0_src1_transposed_small(
+        const char * __restrict__ src0,
+        const char * __restrict__ src1,
+              char * __restrict__ dst,
+        int64_t ne00,
+        uint64_t nb01, uint64_t nb02, uint64_t nb03,
+        uint64_t nb10, uint64_t nb12, uint64_t nb13,
+        int64_t ne0, int64_t ne1,
+        uint64_t nb1, uint64_t nb2, uint64_t nb3) {
+    const int64_t i1 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i1 >= ne1) {
+        return;
+    }
+    const int64_t i2 = blockIdx.y;
+    const int64_t i3 = blockIdx.z;
+
+    const T *    p0      = (const T *) (src0 + i3 * nb03 + i2 * nb02 + i1 * nb01);
+    const char * s1_base = src1 + i3 * nb13 + i2 * nb12;
+    T *          pd      = (T *) (dst + i3 * nb3 + i2 * nb2 + i1 * nb1);
+
+    if constexpr (sizeof(T) == 4) {
+        if (ne0 == 4 && ne00 == 3) {
+            uint4 v;
+            v.x = p0[0];
+            v.y = p0[1];
+            v.z = p0[2];
+            v.w = ((const T *) s1_base)[i1];
+            if (((uintptr_t) pd & 15) == 0) {
+                *reinterpret_cast<uint4 *>(pd) = v;
+            } else {
+                pd[0] = v.x;
+                pd[1] = v.y;
+                pd[2] = v.z;
+                pd[3] = v.w;
+            }
+            return;
+        }
+    }
+
+    for (int64_t i0 = 0; i0 < ne00; ++i0) {
+        pd[i0] = p0[i0];
+    }
+    for (int64_t i0 = ne00; i0 < ne0; ++i0) {
+        const T * p1 = (const T *) (s1_base + (i0 - ne00) * nb10);
+        pd[i0] = p1[i1];
+    }
+}
+
+// Tiled coalesced kernel for dim == 0 when src0 is contiguous along dim 0,
+// src1 is contiguous along dim 1 (e.g. transposed QKV before SSM_CONV),
+// and dst is contiguous along dim 0.
+template <typename T>
+static __global__ void __launch_bounds__(256)
+concat_dim0_src1_transposed(
+        const char * __restrict__ src0,
+        const char * __restrict__ src1,
+              char * __restrict__ dst,
+        int64_t ne00,
+        uint64_t nb01, uint64_t nb02, uint64_t nb03,
+        uint64_t nb10, uint64_t nb12, uint64_t nb13,
+        int64_t ne0, int64_t ne1, int64_t ne2,
+        uint64_t nb1, uint64_t nb2, uint64_t nb3) {
+    __shared__ T tile[32][33];
+
+    const int64_t i1_base = (int64_t) blockIdx.x * 32;
+    const int64_t i0_base = (int64_t) blockIdx.y * 32;
+    const int64_t i23     = blockIdx.z;
+    const int64_t i3      = i23 / ne2;
+    const int64_t i2      = i23 - i3 * ne2;
+
+    const char * s0_base = src0 + i3 * nb03 + i2 * nb02;
+    const char * s1_base = src1 + i3 * nb13 + i2 * nb12;
+          char * d_base  = dst  + i3 * nb3  + i2 * nb2;
+
+    const int tx = threadIdx.x; // 0..31
+    const int ty = threadIdx.y; // 0..7
+
+    // Phase 1: load src1 (coalesced along i1 via tx) into tile[local_i1][local_i0]
+    const int64_t i1_r = i1_base + tx;
+    if (i1_r < ne1) {
+        if (i0_base >= ne00) {
+#pragma unroll
+            for (int l0 = ty; l0 < 32; l0 += 8) {
+                const int64_t i0 = i0_base + l0;
+                if (i0 < ne0) {
+                    const T * p1 = (const T *) (s1_base + (i0 - ne00) * nb10);
+                    tile[tx][l0] = p1[i1_r];
+                }
+            }
+        } else {
+#pragma unroll
+            for (int l0 = ty; l0 < 32; l0 += 8) {
+                const int64_t i0 = i0_base + l0;
+                if (i0 >= ne00 && i0 < ne0) {
+                    const T * p1 = (const T *) (s1_base + (i0 - ne00) * nb10);
+                    tile[tx][l0] = p1[i1_r];
+                }
+            }
+        }
+    }
+
+    // Phase 1b: load src0 (coalesced along i0 via tx) when tile overlaps [0, ne00)
+    if (i0_base < ne00) {
+        const int64_t i0_s = i0_base + tx;
+        if (i0_s < ne00) {
+#pragma unroll
+            for (int l1 = ty; l1 < 32; l1 += 8) {
+                const int64_t i1 = i1_base + l1;
+                if (i1 < ne1) {
+                    const T * p0 = (const T *) (s0_base + i1 * nb01);
+                    tile[l1][tx] = p0[i0_s];
+                }
+            }
+        }
+    }
+
+    __syncthreads();
+
+    // Phase 2: write dst (coalesced along i0 via tx)
+    const int64_t i0_w = i0_base + tx;
+    if (i0_w < ne0) {
+#pragma unroll
+        for (int l1 = ty; l1 < 32; l1 += 8) {
+            const int64_t i1 = i1_base + l1;
+            if (i1 < ne1) {
+                T * pd = (T *) (d_base + i1 * nb1);
+                pd[i0_w] = tile[l1][tx];
+            }
+        }
+    }
+}
+
 template <typename T>
 static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, int dim, cudaStream_t stream) {
     if (dim != 3 && ggml_is_contiguous_to_3(src0) && ggml_is_contiguous_to_3(src1)) {
@@ -160,6 +296,29 @@ static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml
 
         CUDA_CHECK(cudaMemcpyAsync((char *) dst->data,         src0->data, size0, cudaMemcpyDeviceToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync((char *) dst->data + size0, src1->data, size1, cudaMemcpyDeviceToDevice, stream));
+    } else if (dim == 0 && src0->nb[0] == sizeof(T) && src1->nb[1] == sizeof(T) && dst->nb[0] == sizeof(T) &&
+               dst->ne[0] <= 32) {
+        GGML_ASSERT(!ggml_is_quantized(src0->type));
+
+        const dim3 grid_dim((dst->ne[1] + 255) / 256, dst->ne[2], dst->ne[3]);
+        concat_dim0_src1_transposed_small<T><<<grid_dim, 256, 0, stream>>>(
+            (const char *) src0->data, (const char *) src1->data, (char *) dst->data,
+            src0->ne[0], src0->nb[1], src0->nb[2], src0->nb[3],
+            src1->nb[0], src1->nb[2], src1->nb[3],
+            dst->ne[0], dst->ne[1],
+            dst->nb[1], dst->nb[2], dst->nb[3]);
+    } else if (dim == 0 && src0->nb[0] == sizeof(T) && src1->nb[1] == sizeof(T) && dst->nb[0] == sizeof(T) &&
+               dst->ne[0] >= 1024 && dst->ne[2] * dst->ne[3] <= 65535) {
+        GGML_ASSERT(!ggml_is_quantized(src0->type));
+
+        const dim3 block_dim(32, 8, 1);
+        const dim3 grid_dim((dst->ne[1] + 31) / 32, (dst->ne[0] + 31) / 32, dst->ne[2] * dst->ne[3]);
+        concat_dim0_src1_transposed<T><<<grid_dim, block_dim, 0, stream>>>(
+            (const char *) src0->data, (const char *) src1->data, (char *) dst->data,
+            src0->ne[0], src0->nb[1], src0->nb[2], src0->nb[3],
+            src1->nb[0], src1->nb[2], src1->nb[3],
+            dst->ne[0], dst->ne[1], dst->ne[2],
+            dst->nb[1], dst->nb[2], dst->nb[3]);
     } else {
         GGML_ASSERT(!ggml_is_quantized(src0->type));
 
