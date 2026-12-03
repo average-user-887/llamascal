@@ -165,11 +165,47 @@ static __global__ void k_bin_bcast_unravel(const src0_t *         src0,
     dst_row[i0] = ggml_cuda_cast<dst_t>(result);
 }
 
+template <float (*bin_op)(const float, const float)>
+static __global__ void k_bin_cont_f32_vec4(
+        const float4 * src0,
+        const float4 * src1,
+              float4 * dst,
+        const int64_t  n4) {
+    ggml_cuda_pdl_lc();
+    const int64_t i = (int64_t) blockDim.x * blockIdx.x + threadIdx.x;
+    if (i >= n4) {
+        return;
+    }
+    ggml_cuda_pdl_sync();
+    const float4 a = src0[i];
+    const float4 b = src1[i];
+    dst[i] = make_float4(bin_op(a.x, b.x), bin_op(a.y, b.y), bin_op(a.z, b.z), bin_op(a.w, b.w));
+}
+
 template <float (*bin_op)(const float, const float), typename src0_t, typename src1_t, typename dst_t, size_t... I>
 static void launch_bin_bcast_pack(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
                                   const src0_t * src0_dd, const src1_t * src1_dd, dst_t * dst_dd,
                                   cudaStream_t stream, std::index_sequence<I...>) {
     GGML_TENSOR_BINARY_OP_LOCALS
+
+    if constexpr (sizeof...(I) == 1 && std::is_same_v<src0_t, float> && std::is_same_v<src1_t, float> && std::is_same_v<dst_t, float>) {
+        if (src0_dd != nullptr && src1_dd != nullptr &&
+            ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
+            !ggml_is_permuted(src0) && !ggml_is_permuted(src1) && !ggml_is_permuted(dst) &&
+            ggml_are_same_shape(src0, src1) && ggml_are_same_shape(src0, dst)) {
+            const int64_t n = ggml_nelements(dst);
+            if (n > 0 && (n & 3) == 0 && ((((uintptr_t) src0_dd | (uintptr_t) src1_dd | (uintptr_t) dst_dd)) & 15) == 0) {
+                const int64_t n4 = n >> 2;
+                const int64_t num_blocks = (n4 + 255) / 256;
+                if (num_blocks <= INT_MAX) {
+                    const ggml_cuda_kernel_launch_params lp((dim3) num_blocks, 256, 0, stream);
+                    ggml_cuda_kernel_launch(k_bin_cont_f32_vec4<bin_op>, lp,
+                        (const float4 *) src0_dd, (const float4 *) src1_dd, (float4 *) dst_dd, n4);
+                    return;
+                }
+            }
+        }
+    }
 
     int nr0 = ne10 / ne0;
     int nr1 = ne11 / ne1;
