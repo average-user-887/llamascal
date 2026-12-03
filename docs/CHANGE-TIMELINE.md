@@ -15,4 +15,6 @@ Dates are UTC. This is a reconstruction of verifiable public milestones, not a c
 
 Of 46 commits above the pinned upstream baseline in the inspected main history, 20 explicitly credited Claude Opus 5.5; 26 had no explicit model trailer (including merge/docs commits). The v19/v21 speed figures above are README-reported, not independently replayed from the raw audit manifest.
 
+Git records the owner account for the [Nov 26 audit pack](https://github.com/average-user-887/llamascal/commit/8443c3a1) and the [Dec 1 merge](https://github.com/average-user-887/llamascal/commit/ad3c52cb). It records `llamascal-orchestrator` for the [v17 small-K kernel](https://github.com/average-user-887/llamascal/commit/f60e8bad); that does not establish the underlying model or the person who pushed it.
+
 Keep Pascal and Maxwell evidence separate; the hardware and workloads do not support a head-to-head ranking of agent models. See the [PR receipt template](../.github/pull_request_template.md) for future changes.
