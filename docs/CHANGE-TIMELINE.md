@@ -1,0 +1,18 @@
+# llamascal: change and model timeline
+
+Dates are UTC. This is a reconstruction of verifiable public milestones, not a complete log of local experiments. A branch name, Git actor or publication timestamp alone does not establish model authorship.
+
+| Date | Change and disposition | Recorded attribution |
+| --- | --- | --- |
+| Nov 23 | [Wide Q4_K](https://github.com/average-user-887/llamascal/commit/0ad69953), [wide Q5_K](https://github.com/average-user-887/llamascal/commit/804d7e68), and [v11 operator profiler](https://github.com/average-user-887/llamascal/commit/b098f6f). | Claude Opus 5.5, co-credit |
+| Nov 26 | [v13 dispatch witness](https://github.com/average-user-887/llamascal/commit/67df1fa), [lower-vocabulary MTP draft](https://github.com/average-user-887/llamascal/commit/d1ea74a0) and [Pascal dp4a MMQ](https://github.com/average-user-887/llamascal/commit/27b632dd). | Claude Opus 5.5, explicitly credited |
+| Nov 26 onward | [v14](https://github.com/average-user-887/llamascal/commit/585eb84), [v15b](https://github.com/average-user-887/llamascal/commit/c01d483) and [v16](https://github.com/average-user-887/llamascal/commit/636e68f) source changes. The v15b evidence distinguishes source certification from live v14 service. | Model unknown on cited commits |
+| Nov 27 | [v17 integration](https://github.com/average-user-887/llamascal/commit/4efcf2a0), [audit](https://github.com/average-user-887/llamascal/commit/4a08c9ca) and [P104 v17 release](https://github.com/average-user-887/llamascal/releases/tag/p104-v17). Five kernel changes; P104 OLMoE tg128 rose 178.57→186.93 tok/s vs v16 in serialized ABBA. Reported KLD was nonzero but within the v16 repeat envelope, not bit-identical. | Model unknown on cited kernel commits |
+| Nov 28 | [CARD-11](https://github.com/average-user-887/llamascal/commit/d3492bc): paired LDG.64 Q4_K n=3 path included in v19. | Claude Opus 5.5, co-credit |
+| Nov 28 | [v18 float4 GDN](https://github.com/average-user-887/llamascal/commit/06db1094), [FA GQA cap](https://github.com/average-user-887/llamascal/commit/628fa838), [MoE hoist](https://github.com/average-user-887/llamascal/commit/b41c1382), [n=4 MMVQ](https://github.com/average-user-887/llamascal/commit/a97921d4). Individual implementation changes. | Model unknown on cited commits |
+| Nov 28 | CARD-14 [Q4_K n=2](https://github.com/average-user-887/llamascal/commit/44b20d31), [Q5_K n=3](https://github.com/average-user-887/llamascal/commit/cf2e6024), and [test](https://github.com/average-user-887/llamascal/commit/87f04f27). | Claude Opus 5.5, co-credit on code and test |
+| Dec 1 | [v21 tag merged into main](https://github.com/average-user-887/llamascal/commit/ad3c52cb); [public README](https://github.com/average-user-887/llamascal/blob/d17870c953a30f2f748ac33b629913727d7007e7/README.md) reports Qwen3.5-9B-MTP Q4_K_M at 49.04 vs matched v19 48.12 tok/s (+1.92%) across eight legs, single-slot, generated tokens / wall time; +1.51% two-slot and +6.5% post-16.6K decode are different measurements. This verifies merged source and recorded results, not a separately verified binary distribution. | v21 contains explicitly credited CARD-14 work; the overall release is not assigned to a single model |
+
+Of 46 commits above the pinned upstream baseline in the inspected main history, 20 explicitly credited Claude Opus 5.5; 26 had no explicit model trailer (including merge/docs commits). The v19/v21 speed figures above are README-reported, not independently replayed from the raw audit manifest.
+
+Keep Pascal and Maxwell evidence separate; the hardware and workloads do not support a head-to-head ranking of agent models. See the [PR receipt template](../.github/pull_request_template.md) for future changes.
