@@ -1,5 +1,58 @@
 # llamascal
 
+**Pascal (`sm_61`) CUDA kernel work for `llama.cpp`, validated on three real cards.** A fork of [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp) that replaces generic CUDA fallback paths with kernels tuned for NVIDIA GP10x GPUs (no Tensor Cores, 1/64-rate FP16, `__dp4a` INT8 dot products). Output quality is the first constraint: every change is gated on correctness and KL-divergence parity before speed is even looked at.
+
+| | |
+|---|---|
+| **Supported GPUs** | Pascal `sm_61` with `__dp4a`. Benchmarked and certified: **P104-100** (8 GiB, 140 W cap), **Quadro P2000** (5 GiB), **Quadro P620** (2 GiB). Other GTX 10-series / Quadro / Tesla Pascal cards should work but are not measured (list below). |
+| **Current production release** | **`p104-v22x`** (commit `34d41a5`, in service since 2026-12-04). Get it from the [latest release](https://github.com/average-user-887/llamascal/releases/latest). |
+| **Headline gain, `p104-v22x` vs `p104-v21`** | **+2.02%** end-to-end serving tok/s (`Qwen3.5-9B` MTP, `np=1`, 8-leg ABBA, `48.97` to `49.96` tok/s) and **+1.90%** at `np=2`, with bit-exact KLD at `-ub 1` and `-ub 3`. |
+| **Cumulative, `p104-v21` vs stock upstream** | P104-100 `Qwen3.5-9B` plain decode `29.63` to `39.24` tok/s (**+32.4%**), prefill `pp512` `532.9` to `633.8` tok/s (**+18.9%**). MTP serving `38.09` to `49.04` tok/s from `p104-v11` to `p104-v21`. |
+
+Gains are small per release on purpose: later releases keep only changes that survive the gates, and reverted experiments are logged ([example: the `v22x` revert of a faster but KLD-breaking `Q8_0` kernel](docs/llamascal/CHANGELOG.md)). All numbers above come from receipts under [`audit/`](audit/) and the release notes; none are projections.
+
+### Quick start
+
+```bash
+# 1. download the Linux tarball and SHA256SUMS.txt from the latest release page
+#    https://github.com/average-user-887/llamascal/releases/latest
+sha256sum -c SHA256SUMS.txt --ignore-missing         # 2. verify
+mkdir llamascal && tar xzf llamascal-p104-*-linux-x86_64-cuda-sm61.tar.gz -C llamascal   # 3. unpack
+cd llamascal && LD_LIBRARY_PATH=. ./llama-server -m model-Q4_K_M.gguf -ngl 99 -fa on -ub 512   # 4. run
+```
+
+Details, build-from-source and MTP speculative serving: [`docs/llamascal/INSTALL.md`](docs/llamascal/INSTALL.md).
+
+### Documentation
+
+| Doc | What it covers |
+|---|---|
+| [`docs/llamascal/INSTALL.md`](docs/llamascal/INSTALL.md) | Prebuilt tarball, checksum verification, build from source, serving configs |
+| [`docs/llamascal/BENCHMARKS.md`](docs/llamascal/BENCHMARKS.md) | Measurement method and release-by-release results |
+| [`docs/llamascal/CHANGELOG.md`](docs/llamascal/CHANGELOG.md) | `p104-v11` to `p104-v22x`, one line per release |
+| [`docs/llamascal/VALIDATION.md`](docs/llamascal/VALIDATION.md) | The gates a change must pass to be merged or promoted |
+| [`audit/`](audit/) | Sanitized receipts, patch series, hashes, ledger |
+
+### How changes are validated
+
+1. **Correctness:** `test-backend-ops` on every card, zero failures.
+2. **Quality:** WikiText-2 KL divergence against the previous release at several `-ub` values (mean KLD at most `0.0007`, same-top-p at least `98.5%`).
+3. **Speed:** warmed, interleaved ABBA runs on the serving configuration, with drift reported.
+4. **Parity:** container build vs host build within 1%.
+5. **Headroom:** VRAM margin checked, runs thermally guarded at the 140 W cap.
+6. **Transfer:** the change is re-checked on P104-100, P2000 and P620, one card at a time.
+
+Full definitions in [`docs/llamascal/VALIDATION.md`](docs/llamascal/VALIDATION.md). Results from your own Pascal card are welcome: use the *Pascal benchmark report* issue template.
+
+### Links
+
+[Releases](https://github.com/average-user-887/llamascal/releases) | [Merged PR #2, `v22b` optimizations](https://github.com/average-user-887/llamascal/pull/2) | [Open PR #1, change timeline and receipt-first workflow](https://github.com/average-user-887/llamascal/pull/1) | [Upstream project](https://github.com/ggml-org/llama.cpp)
+
+> The sections below are the detailed fork README, last refreshed at `p104-v21`. Where they say "Latest Release", the release table above is current.
+
+---
+
+
 Pascal (`sm_61` / GP10x) CUDA kernels and `llama.cpp` runtime for K-quantized dense, hybrid GatedDeltaNet, and Mixture-of-Experts (MoE) LLM inference, forked from [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp) (`upstream-base` `5bacb7c`).
 
 Bring your own compatible GGUF model.
