@@ -1,5 +1,58 @@
 # llamascal
 
+**Pascal (`sm_61`) CUDA kernel work for `llama.cpp`, validated on three real cards.** A fork of [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp) that replaces generic CUDA fallback paths with kernels tuned for NVIDIA GP10x GPUs (no Tensor Cores, 1/64-rate FP16, `__dp4a` INT8 dot products). Output quality is the first constraint: every change is gated on correctness and KL-divergence parity before speed is even looked at.
+
+| | |
+|---|---|
+| **Supported GPUs** | Pascal `sm_61` with `__dp4a`. Benchmarked and certified: **P104-100** (8 GiB, 140 W cap), **Quadro P2000** (5 GiB), **Quadro P620** (2 GiB). Other GTX 10-series / Quadro / Tesla Pascal cards should work but are not measured (list below). |
+| **Current production release** | **`p104-v22x`** (tag `p104-v22x` = `d76195c`, tree-identical to the production build `34d41a5`; in service since 2026-12-04). Get it from the [latest release](https://github.com/average-user-887/llamascal/releases/latest). |
+| **Headline gain, `p104-v22x` vs `p104-v21`** | **+2.02%** end-to-end serving tok/s (`Qwen3.5-9B` MTP, `np=1`, 8-leg ABBA, `48.97` to `49.96` tok/s) and **+1.90%** at `np=2`, with bit-exact KLD at `-ub 1` and `-ub 3`. |
+| **Cumulative, `p104-v21` vs stock upstream** | P104-100 `Qwen3.5-9B` plain decode `29.63` to `39.24` tok/s (**+32.4%**), prefill `pp512` `532.9` to `633.8` tok/s (**+18.9%**). MTP serving `38.09` to `49.04` tok/s from `p104-v11` to `p104-v21`. |
+
+Gains are small per release on purpose: later releases keep only changes that survive the gates, and reverted experiments are logged ([example: the `v22x` revert of a faster but KLD-breaking `Q8_0` kernel](docs/llamascal/CHANGELOG.md)). All numbers above come from receipts under [`audit/`](audit/) and the release notes; none are projections.
+
+### Quick start
+
+```bash
+# 1. download the Linux tarball and SHA256SUMS.txt from the latest release page
+#    https://github.com/average-user-887/llamascal/releases/latest
+sha256sum -c SHA256SUMS.txt --ignore-missing         # 2. verify
+mkdir llamascal && tar xzf llamascal-p104-*-linux-x86_64-cuda-sm61.tar.gz -C llamascal   # 3. unpack
+cd llamascal && LD_LIBRARY_PATH=. ./llama-server -m model-Q4_K_M.gguf -ngl 99 -fa on -ub 512   # 4. run
+```
+
+Details, build-from-source and MTP speculative serving: [`docs/llamascal/INSTALL.md`](docs/llamascal/INSTALL.md).
+
+### Documentation
+
+| Doc | What it covers |
+|---|---|
+| [`docs/llamascal/INSTALL.md`](docs/llamascal/INSTALL.md) | Prebuilt tarball, checksum verification, build from source, serving configs |
+| [`docs/llamascal/BENCHMARKS.md`](docs/llamascal/BENCHMARKS.md) | Measurement method and release-by-release results |
+| [`docs/llamascal/CHANGELOG.md`](docs/llamascal/CHANGELOG.md) | `p104-v11` to `p104-v22x`, one line per release |
+| [`docs/llamascal/VALIDATION.md`](docs/llamascal/VALIDATION.md) | The gates a change must pass to be merged or promoted |
+| [`audit/`](audit/) | Sanitized receipts, patch series, hashes, ledger |
+
+### How changes are validated
+
+1. **Correctness:** `test-backend-ops` on every card, zero failures.
+2. **Quality:** WikiText-2 KL divergence against the previous release at several `-ub` values (mean KLD at most `0.0007`, same-top-p at least `98.5%`).
+3. **Speed:** warmed, interleaved ABBA runs on the serving configuration, with drift reported.
+4. **Parity:** container build vs host build within 1%.
+5. **Headroom:** VRAM margin checked, runs thermally guarded at the 140 W cap.
+6. **Transfer:** the change is re-checked on P104-100, P2000 and P620, one card at a time.
+
+Full definitions in [`docs/llamascal/VALIDATION.md`](docs/llamascal/VALIDATION.md). Results from your own Pascal card are welcome: use the *Pascal benchmark report* issue template.
+
+### Links
+
+[Releases](https://github.com/average-user-887/llamascal/releases) | [Merged PR #2, `v22b` optimizations](https://github.com/average-user-887/llamascal/pull/2) | [Open PR #1, change timeline and receipt-first workflow](https://github.com/average-user-887/llamascal/pull/1) | [Upstream project](https://github.com/ggml-org/llama.cpp)
+
+> The sections below are the detailed fork reference. Per-release numbers for `p104-v22x` are in [`docs/llamascal/BENCHMARKS.md`](docs/llamascal/BENCHMARKS.md); the kernel-level tables below were measured up to `p104-v21`.
+
+---
+
+
 Pascal (`sm_61` / GP10x) CUDA kernels and `llama.cpp` runtime for K-quantized dense, hybrid GatedDeltaNet, and Mixture-of-Experts (MoE) LLM inference, forked from [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp) (`upstream-base` `5bacb7c`).
 
 Bring your own compatible GGUF model.
@@ -18,7 +71,19 @@ NVIDIA Pascal GP10x GPUs (`sm_61`) remain widely available with 2–24 GiB of GD
 
 ---
 
-## Latest Release: `p104-v21` (`cf2e602`)
+## Latest Release: [`p104-v22x`](https://github.com/average-user-887/llamascal/releases/tag/p104-v22x) (`d76195c`)
+
+Built on `p104-v21` (`cf2e602`), merged in [PR #2](https://github.com/average-user-887/llamascal/pull/2); the `p104-v22x` tag is tree-identical to `34d41a5`, the commit the production build came from.
+
+- **GatedDeltaNet decode**: zero-shared-memory `gated_delta_net_pascal_f4_n1` fast path for `n_tokens == 1`.
+- **MMVQ**: Pascal `vdr=4` hoisted-`y` `Q4_0` `n=1` k-loop, `Q5_K n=2` paired 8-byte `q8_1` loads.
+- **Other ops**: transposed-`src1` `CONCAT`, coalesced `SSM_CONV` prefill plus `float4` `n_t=1` path, 32-bit `fast_div_modulo` in `cpy_scalar`, contiguous 1D `float4` path for binary `F32` ops, tiny-M (`<=32`) quantized `MUL_MAT` at batch `>=64` routed to cuBLAS.
+- **Reverted by the gates**: a `Q8_0` MMVQ k-loop (`6f10124`) broke `Qwen3.5-9B` `-ub 1` KLD parity (`0.002049`) and a `Q6_K` `n=2..3` k-loop failed its op gate; both were dropped.
+- **Measured vs `p104-v21`** (P104-100, `Qwen3.5-9B` MTP serving, 8-leg ABBA): `48.97` to `49.96` tok/s (**+2.02%**), `np=2` `31.51` to `32.10` (**+1.90%**), KLD bit-exact at `-ub 1` and `-ub 3`, VRAM margin 642 MiB. Cumulative MTP serving vs `p104-v17` is about +11.8% (chained from three separate ABBAs).
+
+The `p104-v21` release (below) was the previous production build; it has a tag but no binary release.
+
+### `p104-v21` (`cf2e602`) highlights
 
 - **Paired 8-byte (`LDG.64`) `q8_1` multi-column MMVQ (`v19`–`v21`)**: Replaces scattered `LDG.32` activation reads with aligned 9x `LDG.64` block-pair loads for `Q4_K` (`n=2`, `n=3`) and register-cached `Q5_K` (`n=3`), cutting `Q4_K n=3` operator latency by **18–31%** and accelerating `Q4_K n=2` / `Q5_K n=3` by **9–32%** across P104-100, Quadro P2000, and Quadro P620.
 - **Pascal `MMVQ` K-quant decode (`v11`–`v21`)**: Dedicated `MMVQ_PARAMETERS_PASCAL` dispatch with `vdr=8` (`2x LDG.128`) wide `Q4_K`/`Q5_K` vec-dots, `vdr=4` funnel-shift `Q6_K` vec-dots, hoisted `q8_1` + magic-float across fused `gate+up` FFN projections, single-warp `small_k` (`K < 2048`) `n=1` k-loops, `n=4` `Q4_K`/`Q5_K` k-loops (`K >= 4096`), and multi-token MoE `mul_mat_vec_q_moe` wide vec-dots.
@@ -94,7 +159,7 @@ Multi-column `MMVQ` (`n = 2, 3`) directly governs MTP draft verification (`n = 3
 
 ---
 
-## Summary of Modified Files (`upstream-base..p104-v21`)
+## Summary of Modified Files (`upstream-base..p104-v21`; `p104-v22x` adds the ops listed above, see [PR #2](https://github.com/average-user-887/llamascal/pull/2))
 
 `git diff --stat upstream-base..p104-v21` touches **11 files (`+1,844` insertions, `-152` deletions)**:
 
@@ -182,15 +247,16 @@ Sanitized benchmark receipts, exported patch series, binary SHA-256 records, the
 
 ### Branches
 
-- `main` — Default branch tracking the latest promoted `llamascal` source (`p104-v21`, `cf2e602`), this `README.md`, and the [`audit/`](https://github.com/average-user-887/llamascal/tree/main/audit) verification archive.
+- `main` — Default branch tracking the latest promoted `llamascal` source (`p104-v22x`, `d76195c`), this `README.md`, and the [`audit/`](https://github.com/average-user-887/llamascal/tree/main/audit) verification archive.
 - `llamascal` — Pure code branch (`cf2e602`) atop `upstream-base` without `audit/`, for clean `git diff upstream-base..llamascal` inspection or rebasing.
 - `upstream-base` — Unmodified `ggml-org/llama.cpp` baseline (`5bacb7c`).
 
-### Release Tags (`p104-v11` .. `p104-v21`)
+### Release Tags (`p104-v11` .. `p104-v22x`)
 
 | Tag | Commit | Highlights |
 |---|---|---|
-| [`p104-v21`](https://github.com/average-user-887/llamascal/releases/tag/p104-v21) | `cf2e602` | **Latest**: `n>=1` `float4` GDN, lifted Pascal `fattn-tile` `gqa_limit`, hoisted MoE MMVQ, `n=4` `q45` k-loop, and paired `LDG.64` `q8_1` loads for `Q4_K n=2` & `Q5_K n=3`. |
+| [`p104-v22x`](https://github.com/average-user-887/llamascal/releases/tag/p104-v22x) | `d76195c` | **Latest**: zero-SMEM GDN `n_tokens == 1`, `Q4_0` `n=1` and `Q5_K n=2` MMVQ, faster `CONCAT`/`SSM_CONV`/`CPY`/binary ops, tiny-M cuBLAS routing (+2.02% MTP serving vs `p104-v21`). |
+| [`p104-v21`](https://github.com/average-user-887/llamascal/releases/tag/p104-v21) | `cf2e602` | `n>=1` `float4` GDN, lifted Pascal `fattn-tile` `gqa_limit`, hoisted MoE MMVQ, `n=4` `q45` k-loop, and paired `LDG.64` `q8_1` loads for `Q4_K n=2` & `Q5_K n=3`. |
 | [`p104-v19`](https://github.com/average-user-887/llamascal/releases/tag/p104-v19) | `d3492bc` | Paired 8-byte (`LDG.64`) `q8_1` loads in Pascal `Q4_K` 3-column MMVQ (`-18%..-31%` op latency across 3 GPUs; `+7.5%` MTP serving). |
 | [`p104-v17`](https://github.com/average-user-887/llamascal/releases/tag/p104-v17) | `f60e8ba` | SMEM-staged `float4` GDN (`n>=16`), `half2 KV_tmp` decode FlashAttention (`ncols<=8`), fused `gate+up` `n=1` MMVQ, wide MoE MMVQ, and single-warp `small_k` `n=1` k-loops. |
 | [`p104-v16`](https://github.com/average-user-887/llamascal/releases/tag/p104-v16) | `636e68f` | Pascal MMQ tail-wave `J=64` guard, thin `FP32` `MMVF` MoE router fast-path, and `Q4_K J<=16` `i0`-outer loop. |
