@@ -1,6 +1,6 @@
 # Benchmarks
 
-Every number here comes from a receipt: the release notes, [`audit/docs/LEDGER.md`](../../audit/docs/LEDGER.md) and the per-run files under [`audit/receipts/`](../../audit/receipts/). The `p104-v22x` rows are from the `p104-v22x` release notes and [PR #2](https://github.com/average-user-887/llamascal/pull/2). Measured on the three certified cards (P104-100, Quadro P2000, Quadro P620), one card active at a time.
+Every number here comes from a receipt: the release notes, [`audit/docs/LEDGER.md`](../../audit/docs/LEDGER.md) and the per-run files under [`audit/receipts/`](../../audit/receipts/). The `p104-v22x` rows are from the [`p104-v22x` release notes](https://github.com/average-user-887/llamascal/releases/tag/p104-v22x), whose raw receipts are in `llamascal-audit-receipts-v22x.tar.gz`, and [PR #2](https://github.com/average-user-887/llamascal/pull/2). Measured on the three certified cards (P104-100, Quadro P2000, Quadro P620), one card active at a time.
 
 ## Method
 
@@ -20,7 +20,7 @@ Every number here comes from a receipt: the release notes, [`audit/docs/LEDGER.m
 | `p104-v17` | `f60e8ba` | 44.62 | 29.98 | 446.10 | 58.86 | 7365 / 7467 MiB |
 | `p104-v19` | `d3492bc` | 47.95 | 31.37 | 446.40 | 64.53 | 7365 / 7467 MiB |
 | `p104-v21` | `cf2e602` | 49.04 | 31.79 | 456-457 | 68.8-69.2 | 7365 / 7467 MiB |
-| **`p104-v22x`** | `34d41a5` | **49.96** | **32.10** | not re-measured | not re-measured | not re-measured |
+| **`p104-v22x`** | `d76195c` | **49.96** | **32.10** | 459.1 | 69.35 | 7365 / 7467 MiB |
 
 Peak VRAM is `np=1 / np=2`. Matched ABBA between neighbouring releases:
 
@@ -30,7 +30,7 @@ Peak VRAM is `np=1 / np=2`. Matched ABBA between neighbouring releases:
 | **`v21` vs `v22x` (8 legs)** | 48.97 | 49.96 | **+2.02%** | A 0.800%, B 0.014% |
 | `v21` vs `v22x`, `np=2` | 31.51 | 32.10 | +1.90% | - |
 
-Draft acceptance is unchanged between `v21` and `v22x` (`0.782`), and KLD at `-ub 1` and `-ub 3` is bit-exact.
+The 16.6K-prompt row for `v22x` is a single request per leg (prefill +0.37%, decode +0.65% vs `v21`). Draft acceptance is unchanged between `v21` and `v22x` (`0.782`), and KLD at `-ub 1` and `-ub 3` is bit-exact.
 
 ## Plain `llama-bench` on P104-100, `Qwen3.5-9B-Q4_K_M`
 
